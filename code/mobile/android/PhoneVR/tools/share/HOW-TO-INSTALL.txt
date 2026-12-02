@@ -8,17 +8,23 @@ WHAT YOU NEED
   - PC and phone on the same fast Wi-Fi (5 GHz). Best: turn on Windows
     "Mobile hotspot" (5 GHz) and connect the phone straight to the PC.
 
-EASY WAY
-   Double-click Setup.bat. It checks SteamVR, downloads ALVR v20.8.0 and sets it up for
-   this app, makes a desktop shortcut, and can install the app over USB. Then skip to 3).
-   The steps below are the same thing by hand.
+QUICK START (3 steps)
+   1. Unzip this folder first (right-click the zip > Extract All), then double-click Setup.bat
+      and answer its questions. It checks SteamVR, downloads ALVR v20.8.0 and sets it up for
+      this app, makes a desktop shortcut, and can install the app on a USB-connected phone.
+      If Windows says "Windows protected your PC": click More info > Run anyway.
+   2. No USB? Send the .apk to your phone (Drive, Discord, USB...) and tap it there.
+   3. Open "ALVR Dashboard (Phone PCVR)" on the desktop, open Phone PCVR on the phone and tap
+      Start VR, click Trust in the dashboard, then launch SteamVR from the dashboard.
+
+Everything below is only needed if something goes wrong or you want to do it by hand.
 
 1) INSTALL THE APP ON THE PHONE
    Option A (no PC tools): copy the .apk to the phone (USB, Drive, Discord...),
      tap it, and allow "Install unknown apps" for whichever app opened it.
      Play Protect may warn that the app is unknown: tap "More details" > "Install anyway".
-   Option B (USB): turn on USB debugging on the phone, plug it in, and
-     double-click Install-to-phone.bat.
+   Option B (USB): turn on USB debugging on the phone, plug it in, run Setup.bat and
+     answer yes to "Install the app on a phone plugged in by USB".
 
 2) INSTALL THE PC STREAMER
    Download ALVR v20.8.0 exactly (other versions won't connect):

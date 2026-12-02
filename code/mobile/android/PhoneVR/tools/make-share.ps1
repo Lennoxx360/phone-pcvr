@@ -41,14 +41,14 @@ New-Item -ItemType Directory -Force $dir | Out-Null
 
 Copy-Item $apk.FullName "$dir\$name.apk"
 Copy-Item "$PSScriptRoot\share\HOW-TO-INSTALL.txt" $dir
-(Get-Content "$PSScriptRoot\share\Install-to-phone.bat" -Raw) -replace '__APK__', "$name.apk" |
-    Set-Content -Encoding ascii "$dir\Install-to-phone.bat"
-(Get-Content "$PSScriptRoot\share\Setup.bat" -Raw) -replace '__APK__', "$name.apk" |
+# CRLF: cmd.exe misreads LF-only batch files.
+((Get-Content "$PSScriptRoot\share\Setup.bat" -Raw) -replace '__APK__', "$name.apk") -replace "`r?`n", "`r`n" |
     Set-Content -Encoding ascii "$dir\Setup.bat"
 
-# PC side: ALVR profile script (+ its helper) and the optional PC assist app.
+# PC side: setup script, ALVR profile script (+ its helper) and the optional PC assist app.
 $pc = New-Item -ItemType Directory -Force "$dir\PC"
-Copy-Item "$PSScriptRoot\alvr-pc-profile.ps1", "$PSScriptRoot\steamvr-helpers.ps1" $pc
+Copy-Item "$PSScriptRoot\share\Setup-PC.ps1", "$PSScriptRoot\alvr-pc-profile.ps1", "$PSScriptRoot\steamvr-helpers.ps1" $pc
+if (-not (Test-Path "$pc\Setup-PC.ps1")) { throw 'Setup-PC.ps1 missing from the package' }
 $assist = New-Item -ItemType Directory -Force "$pc\pc-assist"
 $repo = Resolve-Path "$proj\..\..\..\.."
 Copy-Item "$repo\pc-assist\pc_assist.py", "$repo\pc-assist\requirements.txt", "$repo\pc-assist\README.md" $assist
