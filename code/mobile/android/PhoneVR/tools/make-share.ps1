@@ -43,6 +43,8 @@ Copy-Item $apk.FullName "$dir\$name.apk"
 Copy-Item "$PSScriptRoot\share\HOW-TO-INSTALL.txt" $dir
 (Get-Content "$PSScriptRoot\share\Install-to-phone.bat" -Raw) -replace '__APK__', "$name.apk" |
     Set-Content -Encoding ascii "$dir\Install-to-phone.bat"
+(Get-Content "$PSScriptRoot\share\Setup.bat" -Raw) -replace '__APK__', "$name.apk" |
+    Set-Content -Encoding ascii "$dir\Setup.bat"
 
 # PC side: ALVR profile script (+ its helper) and the optional PC assist app.
 $pc = New-Item -ItemType Directory -Force "$dir\PC"

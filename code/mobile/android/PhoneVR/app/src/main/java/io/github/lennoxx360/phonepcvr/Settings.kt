@@ -437,6 +437,20 @@ object Settings {
 
     /** Positional timewarp: shift the picture for walking/leaning/tilting at display time. */
     const val TW_POSITIONAL = "tw_positional"
+    /**
+     * Head tracking with the camera's optical (OIS) and video (EIS) stabilisation forced off. The
+     * app opens the camera itself and shares it with ARCore, as hands do. Stabilisation moves the
+     * picture under ARCore's lens model, which can make 6DoF feel floaty. Next VR start.
+     */
+    const val CAMERA_NO_STABILIZATION = "camera_no_stabilization"
+    /**
+     * Experiment: the hands stream comes from the ultrawide lens (much wider view, hands stay in
+     * frame) while ARCore keeps its own lens. Needs hand tracking with the HD stream, on phones
+     * whose ultrawide is part of ARCore's camera. Next VR start.
+     */
+    const val HANDS_ULTRAWIDE = "hands_ultrawide"
+    /** Flashlight on while tracking, for dark rooms (the app opens the camera). Next VR start. */
+    const val TRACKING_TORCH = "tracking_torch"
     /** Distance of the plane positional timewarp assumes the scene is on. */
     const val TW_PLANE_M = "tw_plane_m"
     /**
@@ -451,6 +465,17 @@ object Settings {
      * emulation off on the PC so it doesn't fire as well.
      */
     const val HANDS_PHONE_GESTURES = "hands_phone_gestures"
+    /**
+     * Never freeze 6DoF position because a hand is in front of the camera. The freeze protects
+     * against ARCore mistaking hand motion for head motion; turn it off to see if that happens.
+     */
+    const val HANDS_NO_6DOF_PAUSE = "hands_no_6dof_pause"
+    /** Stage 1: convert the next hand frame while MediaPipe works on this one (~2x the rate). */
+    const val HANDS_PIPELINED = "hands_pipelined"
+    /** Stage 2: low-lag wrist tracker + prediction over the full latency (the head's recipe). */
+    const val HANDS_RESPONSIVE = "hands_responsive"
+    /** Stage 3: depth from a steady hand size instead of MediaPipe's per-frame size. */
+    const val HANDS_STABLE_DEPTH = "hands_stable_depth"
     /** Left pinch and drag = left thumbstick (walk); a quick left pinch is still a click. */
     const val HANDS_AIR_JOYSTICK = "hands_air_joystick"
     const val HANDS_PC_ASSIST = "hands_pc_assist"
@@ -469,6 +494,26 @@ object Settings {
     val EXPERIMENTAL =
         listOf(
             Toggle(TW_POSITIONAL, false, R.string.tw_positional, R.string.tw_positional_desc),
+            Toggle(
+                CAMERA_NO_STABILIZATION,
+                false,
+                R.string.camera_no_stabilization,
+                R.string.camera_no_stabilization_desc),
+            Toggle(HANDS_ULTRAWIDE, false, R.string.hands_ultrawide, R.string.hands_ultrawide_desc),
+            Toggle(TRACKING_TORCH, false, R.string.tracking_torch, R.string.tracking_torch_desc),
+            Toggle(
+                HANDS_NO_6DOF_PAUSE,
+                false,
+                R.string.hands_no_6dof_pause,
+                R.string.hands_no_6dof_pause_desc),
+            Toggle(HANDS_PIPELINED, false, R.string.hands_pipelined, R.string.hands_pipelined_desc),
+            Toggle(
+                HANDS_RESPONSIVE, false, R.string.hands_responsive, R.string.hands_responsive_desc),
+            Toggle(
+                HANDS_STABLE_DEPTH,
+                false,
+                R.string.hands_stable_depth,
+                R.string.hands_stable_depth_desc),
             Toggle(HANDS_HD_CAMERA, true, R.string.hands_hd_camera, R.string.hands_hd_camera_desc),
             Toggle(
                 HANDS_PHONE_GESTURES,

@@ -36,6 +36,55 @@ enum {
 
 // Solves t (OpenCV camera frame) so that world[i] + t projects onto image[i] (normalized 0..1).
 // Returns false if the system is degenerate or the hand would be behind the camera.
+// Rigid palm size of a MediaPipe metric hand (m): wrist to the four knuckles plus the knuckle
+// spans. Finger poses don't change it, so its frame-to-frame variation is MediaPipe's scale noise.
+inline float palmSize(const float w[21][3]) {
+    const int kn[4] = {5, 9, 13, 17};   // index, middle, ring, pinky MCP
+    auto d = [&](int a, int b) {
+        float x = w[a][0] - w[b][0], y = w[a][1] - w[b][1], z = w[a][2] - w[b][2];
+        return std::sqrt(x * x + y * y + z * z);
+    };
+    float s = 0;
+    for (int i = 0; i < 4; i++)
+        s += d(0, kn[i]);
+    for (int i = 0; i < 3; i++)
+        s += d(kn[i], kn[i + 1]);
+    return s;
+}
+
+// Stable depth (experimental toggle). The hand's distance comes from fitting MediaPipe's metric
+// shape to the image, and the solved distance is proportional to that shape's size. MediaPipe's
+// size wobbles from frame to frame, and every percent is ~4 mm of depth at 40 cm. A real hand
+// doesn't change size, so the shape is rescaled to the long-term average palm size before the
+// fit: the depth then only carries the image measurement noise.
+class HandScaleStabilizer {
+  public:
+    // Factor to scale this frame's metric shape by (1 while warming up or for odd input).
+    float factor(const float w[21][3]) {
+        float p = palmSize(w);
+        if (!(p > 0.08f && p < 0.6f))
+            return 1.f;
+        if (n_ == 0) {
+            ref_ = p;
+        } else {
+            // Running mean for the first 30 frames, then a slow average; one wild frame can only
+            // pull it by its clamped amount.
+            float a = n_ < 30 ? 1.f / (float) (n_ + 1) : 0.01f;
+            float pc = std::fmax(ref_ * 0.8f, std::fmin(ref_ * 1.25f, p));
+            ref_ += a * (pc - ref_);
+        }
+        n_++;
+        if (n_ < 10)
+            return 1.f;
+        return std::fmax(0.8f, std::fmin(1.25f, ref_ / p));
+    }
+    void reset() { n_ = 0; }
+
+  private:
+    float ref_ = 0;
+    int n_ = 0;
+};
+
 inline bool solveTranslation(const float world[21][3],
                              const float image[21][2],
                              const Intrinsics &k,
@@ -141,6 +190,27 @@ inline float pinchDistance(const float p[21][3], float zWeight = 1.f, bool pads 
     if (!pads)
         return segDist(tt, it, it);
     return std::fmin(segDist(tt, id, it), segDist(it, ti, tt));   // both include tip-tip
+}
+
+// Undo lens distortion on normalized (0..1) image points in place. k: fx fy cx cy w h in pixels;
+// d: k1 k2 k3 p1 p2 (Android LENS_DISTORTION, Brown-Conrady). Fixed-point iteration, plenty for
+// the ultrawide's distortion at hand-tracking accuracy.
+inline void undistortLandmarks(float *pts, int count, const float *k, const float *d) {
+    for (int i = 0; i < count; i++) {
+        float xd = (pts[2 * i] * k[4] - k[2]) / k[0];
+        float yd = (pts[2 * i + 1] * k[5] - k[3]) / k[1];
+        float x = xd, y = yd;
+        for (int it = 0; it < 8; it++) {
+            float r2 = x * x + y * y;
+            float radial = 1 + r2 * (d[0] + r2 * (d[1] + r2 * d[2]));
+            float dx = 2 * d[3] * x * y + d[4] * (r2 + 2 * x * x);
+            float dy = d[3] * (r2 + 2 * y * y) + 2 * d[4] * x * y;
+            x = (xd - dx) / radial;
+            y = (yd - dy) / radial;
+        }
+        pts[2 * i] = (x * k[0] + k[2]) / k[4];
+        pts[2 * i + 1] = (y * k[1] + k[3]) / k[5];
+    }
 }
 
 // Places one MediaPipe hand in the ARCore world. Returns false if it can't be solved.
@@ -566,6 +636,138 @@ struct HandFilterConfig {
     float maxJumpM = 0.25f;
     // 0 = both hands (automatic sides), 1 = left hand only, 2 = right hand only.
     int handMode = 0;
+    // ---- Responsive mode (experimental toggle) ----
+    // The head's recipe applied to hands: a constant-velocity (alpha-beta) wrist tracker that
+    // follows a moving hand with almost no lag and only smooths hard when the hand is still,
+    // then prediction to the display time over the whole measured latency. The default One-Euro
+    // wrist at 1 Hz plus prediction capped at 0.12 s left hands ~150 ms behind ("suggestions").
+    bool responsive = false;
+    float rAlphaStill = 0.30f, rAlphaMove = 0.85f;            // sideways gain, still -> moving
+    float rAlongAlphaStill = 0.15f, rAlongAlphaMove = 0.50f;  // along the camera ray (depth)
+    float rAdaptSpeed[2] = {0.05f, 0.30f};                     // m/s: still below, moving above
+    float rPredictionFadeInSpeed[2] = {0.04f, 0.15f};          // m/s
+    float rMaxPredictionS = 0.20f;   // covers capture -> display (~0.15 s) plus a short coast
+    float rMaxSpeed = 3.0f;          // m/s, velocity clamp (a glitch can't fling the hand)
+    float rBrakeBeta = 0.9f;         // velocity gain when a detection opposes the motion
+    float rBrakeMinM = 0.006f;       // ...and lands at least this far behind the prediction
+    float rAlongVelocityFactor = 0.2f;   // depth barely feeds the velocity (size-based glitches)
+    float rOutlierSideM = 0.03f, rOutlierAlongM = 0.06f;   // residuals beyond: outliers
+    float rOutlierGain = 0.25f;      // position gain left for an outlier (no velocity change)
+    float rVelocityCutoffHz = 3.0f;  // low-pass on the velocity used for gating and prediction
+    float rShapeMinCutoffHz = 4.0f, rShapeBeta = 6.0f;
+};
+
+// Responsive wrist: alpha-beta tracker (position + velocity), separate gains sideways and along
+// the camera ray, gains rising with speed. Beta follows the critically damped relation
+// beta = alpha^2 / (2 - alpha), so a constant-velocity hand is followed with zero steady lag.
+// Robustness (the first version teleported hands 15-30 cm on device): depth comes from the
+// hand's apparent size and glitches by 10-20 cm for single frames, so depth hardly feeds the
+// velocity; residuals beyond rOutlier* are treated as outliers (small position step, no velocity
+// change); the velocity used for speed gating and prediction is low-passed; gains are defined at
+// 15 detections/s and converted for the actual interval.
+class AlphaBetaRootFilter {
+  public:
+    void reset() { init_ = false; }
+    bool initialized() const { return init_; }
+
+    void update(const float z[3], const float cam[3], double t, const HandFilterConfig &c) {
+        float dt = (float) (t - t_);
+        if (!init_ || dt > 0.25f) {   // first sample, or a gap too long to bridge
+            for (int i = 0; i < 3; i++) {
+                x_[i] = z[i];
+                v_[i] = vp_[i] = 0;
+            }
+            lastSideOutlier_ = lastAlongOutlier_ = false;
+            t_ = t;
+            init_ = true;
+            return;
+        }
+        if (dt <= 1e-4f)
+            return;
+        t_ = t;
+        float ray[3];
+        for (int i = 0; i < 3; i++)
+            ray[i] = z[i] - cam[i];
+        if (!normalize3(ray)) {
+            ray[0] = ray[1] = 0;
+            ray[2] = -1;
+        }
+        float xp[3], r[3], side[3];
+        for (int i = 0; i < 3; i++) {
+            xp[i] = x_[i] + v_[i] * dt;
+            r[i] = z[i] - xp[i];
+        }
+        float ra = dot(r, ray);
+        for (int i = 0; i < 3; i++)
+            side[i] = r[i] - ra * ray[i];
+        float rs = std::sqrt(dot(side, side));
+        bool sideOutlier = rs > c.rOutlierSideM, alongOutlier = std::fabs(ra) > c.rOutlierAlongM;
+        // A glitch is one frame; a second big residual the same way is the hand really moving
+        // (e.g. starting fast from rest), so it's accepted.
+        if (sideOutlier && lastSideOutlier_ && dot(side, lastSide_) > 0)
+            sideOutlier = false;
+        if (alongOutlier && lastAlongOutlier_ && ra * lastAlong_ > 0)
+            alongOutlier = false;
+        lastSideOutlier_ = rs > c.rOutlierSideM && sideOutlier;
+        lastAlongOutlier_ = std::fabs(ra) > c.rOutlierAlongM && alongOutlier;
+        for (int i = 0; i < 3; i++)
+            lastSide_[i] = side[i];
+        lastAlong_ = ra;
+        float raC = std::fmax(-c.maxAlongStepM, std::fmin(c.maxAlongStepM, ra));
+
+        float speed = std::sqrt(dot(vp_, vp_));
+        float g = std::fmin(
+            1.f, std::fmax(0.f, (speed - c.rAdaptSpeed[0]) / (c.rAdaptSpeed[1] - c.rAdaptSpeed[0])));
+        g = g * g * (3 - 2 * g);
+        float k = dt / 0.0667f;   // gains are tuned per 15 Hz step
+        auto perStep = [k](float a) { return 1.f - std::pow(1.f - a, k); };
+        float as = perStep(c.rAlphaStill + g * (c.rAlphaMove - c.rAlphaStill));
+        float aa = perStep(c.rAlongAlphaStill + g * (c.rAlongAlphaMove - c.rAlongAlphaStill));
+        float bs = as * as / (2 - as), asFull = as;
+        float ba = aa * aa / (2 - aa) * c.rAlongVelocityFactor;
+        if (sideOutlier) {
+            as *= c.rOutlierGain;
+            bs = 0;
+        }
+        if (alongOutlier) {
+            aa *= c.rOutlierGain;
+            ba = 0;
+        }
+        // Braking: a moving hand whose new (trustworthy) detection lands behind the prediction
+        // slowed down; correct the sideways velocity hard so the prediction doesn't fly on.
+        float vAlong = dot(v_, ray), rv = 0;
+        for (int i = 0; i < 3; i++)
+            rv += side[i] * (v_[i] - vAlong * ray[i]);
+        // Also on a suspected glitch: braking can only slow the hand, never fling it.
+        bool brake = g > 0.5f && rv < 0 && rs > c.rBrakeMinM;
+        if (brake) {
+            bs = std::fmax(bs, c.rBrakeBeta);
+            as = asFull;   // a stop isn't a glitch: take the full position correction too
+        }
+        for (int i = 0; i < 3; i++) {
+            x_[i] = xp[i] + as * side[i] + aa * raC * ray[i];
+            v_[i] += (bs * side[i] + ba * raC * ray[i]) / dt;
+        }
+        float vs = std::sqrt(dot(v_, v_));
+        if (vs > c.rMaxSpeed)
+            for (int i = 0; i < 3; i++)
+                v_[i] *= c.rMaxSpeed / vs;
+        float tau = 1.f / (2 * (float) M_PI * c.rVelocityCutoffHz);
+        float av = 1.f / (1.f + tau / dt);
+        for (int i = 0; i < 3; i++)
+            vp_[i] = brake ? v_[i] : vp_[i] + av * (v_[i] - vp_[i]);
+    }
+
+    const float *value() const { return x_; }
+    // Low-passed velocity: what speed gating and prediction use.
+    const float *velocity() const { return vp_; }
+
+  private:
+    bool init_ = false;
+    float x_[3] = {0, 0, 0}, v_[3] = {0, 0, 0}, vp_[3] = {0, 0, 0};
+    double t_ = 0;
+    bool lastSideOutlier_ = false, lastAlongOutlier_ = false;
+    float lastSide_[3] = {0, 0, 0}, lastAlong_ = 0;
 };
 
 // Wrist filter with different smoothing sideways and along the camera ray (see config).
@@ -676,22 +878,26 @@ class HandFilter {
             }
             if (!tr.active || t - tr.lastSeenT > config.holdS) {
                 tr.root.reset();
+                tr.fast.reset();
                 for (auto &f : tr.shape)
                     f.reset();
             }
+            // Both wrist filters run, so the toggle can switch live.
             tr.root.update(o.points[0], o.cameraPos, t, config);
+            tr.fast.update(o.points[0], o.cameraPos, t, config);
             for (int i = 1; i < 21; i++) {
                 float off[3];
                 sub(o.points[i], o.points[0], off);
-                tr.shape[i].minCutoffHz = config.shapeMinCutoffHz;
-                tr.shape[i].beta = config.shapeBeta;
+                tr.shape[i].minCutoffHz =
+                    config.responsive ? config.rShapeMinCutoffHz : config.shapeMinCutoffHz;
+                tr.shape[i].beta = config.responsive ? config.rShapeBeta : config.shapeBeta;
                 tr.shape[i].derivCutoffHz = config.derivCutoffHz;
                 tr.shape[i].update(off, t);
             }
             tr.active = true;
             tr.everSeen = true;
             tr.lastSeenT = t;
-            placed[side] = tr.root.value();
+            placed[side] = tr.wrist(config.responsive);
             detectionSide_[order[kk]] = side;
             labelVotes_[side][o.isLeft ? 0 : 1]++;
         }
@@ -700,7 +906,7 @@ class HandFilter {
             const float *p = placed[1 - s];
             if (taken[s] || !p || !tracks_[s].active)
                 continue;
-            if (dist(tracks_[s].root.value(), p) < config.sameHandM) {
+            if (dist(tracks_[s].wrist(config.responsive), p) < config.sameHandM) {
                 tracks_[s].active = false;
                 mergedTracks_++;
             }
@@ -733,17 +939,27 @@ class HandFilter {
         double sinceSeen = t - tr.lastSeenT;
         if (sinceSeen > config.holdS + 0.15)   // target time runs ~0.1 s ahead of capture
             return false;
-        const float *v = tr.root.velocity();
+        bool fast = config.responsive;
+        const float *v = fast ? tr.fast.velocity() : tr.root.velocity();
         float speed = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
-        float lo = config.predictionFadeInSpeed[0], hi = config.predictionFadeInSpeed[1];
+        float lo = fast ? config.rPredictionFadeInSpeed[0] : config.predictionFadeInSpeed[0];
+        float hi = fast ? config.rPredictionFadeInSpeed[1] : config.predictionFadeInSpeed[1];
         float g = std::fmin(1.f, std::fmax(0.f, (speed - lo) / (hi - lo)));
         g = g * g * (3 - 2 * g);
-        // Coast along the velocity for a short while after the last detection, then hold.
-        float horizon = (float) std::fmin(sinceSeen, config.coastS + 0.1) + tr.root.lagS();
-        horizon = std::fmin(std::fmax(horizon, 0.f), config.maxPredictionS);
+        float horizon;
+        if (fast) {
+            // Predict over the whole capture -> display gap; after a dropout that keeps it to a
+            // short coast, then the hand holds still.
+            horizon = std::fmin(std::fmax((float) sinceSeen, 0.f), config.rMaxPredictionS);
+        } else {
+            // Coast along the velocity for a short while after the last detection, then hold.
+            horizon = (float) std::fmin(sinceSeen, config.coastS + 0.1) + tr.root.lagS();
+            horizon = std::fmin(std::fmax(horizon, 0.f), config.maxPredictionS);
+        }
+        const float *base = tr.wrist(fast);
         float root[3];
         for (int k = 0; k < 3; k++)
-            root[k] = tr.root.value()[k] + v[k] * horizon * g;
+            root[k] = base[k] + v[k] * horizon * g;
         for (int k = 0; k < 3; k++)
             out[0][k] = root[k];
         for (int i = 1; i < 21; i++) {
@@ -762,7 +978,11 @@ class HandFilter {
         bool everSeen = false;
         double lastSeenT = 0;
         RayRootFilter root;
+        AlphaBetaRootFilter fast;     // responsive mode's wrist
         fusion::OneEuro3 shape[21];   // joints relative to the wrist (index 0 unused)
+        const float *wrist(bool responsive) const {
+            return responsive && fast.initialized() ? fast.value() : root.value();
+        }
     };
 
     static float dist(const float a[3], const float b[3]) {

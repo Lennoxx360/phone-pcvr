@@ -472,6 +472,13 @@ class PoseFusion {
         return positionFilter.initialized() || holdState_ != 0 ? holdState_ : -1;
     }
 
+    // Camera position relative to the head centre for this phone (see Config). Any thread.
+    void setCameraInHead(const float c[3]) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (int i = 0; i < 3; i++)
+            config.cameraInHead[i] = c[i];
+    }
+
     // Upper bound on position extrapolation (seconds). Any thread.
     void setMaxPrediction(float s) {
         std::lock_guard<std::mutex> lock(mutex_);

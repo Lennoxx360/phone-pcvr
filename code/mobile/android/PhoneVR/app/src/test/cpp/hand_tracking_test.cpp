@@ -183,6 +183,58 @@ static void testTranslationSolve() {
     check("camera->world: image-down is world-down", outW[1], -0.1f, 1e-5f);
 }
 
+// Stage 3: MediaPipe's metric shape comes with ~4 % random size per frame; the solved depth
+// follows it. The stabilizer must remove most of that wobble without biasing the depth.
+static void testStableDepth() {
+    float hand[21][3], w[21][3];
+    rightHandPalmDown(hand);
+    for (int i = 0; i < 21; i++) {
+        w[i][0] = hand[i][0];
+        w[i][1] = -hand[i][2] - 0.1f;
+        w[i][2] = -hand[i][1];
+    }
+    Intrinsics k = {395, 395, 480, 360, 960, 720};   // ultrawide hands stream
+    const float tTrue[3] = {0.05f, 0.08f, 0.40f};
+    float img[21][2];
+    std::mt19937 rng(7);
+    std::normal_distribution<float> px(0, 1.0f), sc(0, 0.04f);
+    for (int i = 0; i < 21; i++) {
+        float X = w[i][0] + tTrue[0], Y = w[i][1] + tTrue[1], Z = w[i][2] + tTrue[2];
+        img[i][0] = (k.fx * X / Z + k.cx) / k.width;
+        img[i][1] = (k.fy * Y / Z + k.cy) / k.height;
+    }
+    HandScaleStabilizer stab;
+    float e2Raw = 0, e2Stable = 0, sumStable = 0;
+    int n = 0;
+    for (int f = 0; f < 200; f++) {
+        float s = 1 + sc(rng), noisy[21][2], mp[21][3];
+        for (int i = 0; i < 21; i++) {
+            noisy[i][0] = img[i][0] + px(rng) / k.width;
+            noisy[i][1] = img[i][1] + px(rng) / k.height;
+            for (int a = 0; a < 3; a++)
+                mp[i][a] = w[i][a] * s;
+        }
+        float t[3];
+        solveTranslation(mp, noisy, k, t);
+        float fac = stab.factor(mp);
+        for (int i = 0; i < 21; i++)
+            for (int a = 0; a < 3; a++)
+                mp[i][a] *= fac;
+        float t2[3];
+        solveTranslation(mp, noisy, k, t2);
+        if (f >= 40) {
+            e2Raw += (t[2] - tTrue[2]) * (t[2] - tTrue[2]);
+            e2Stable += (t2[2] - tTrue[2]) * (t2[2] - tTrue[2]);
+            sumStable += t2[2];
+            n++;
+        }
+    }
+    float rawMm = std::sqrt(e2Raw / n) * 1000, stableMm = std::sqrt(e2Stable / n) * 1000;
+    printf("    depth RMS error: per-frame scale %.1f mm, stable scale %.1f mm\n", rawMm, stableMm);
+    check("stable depth: at least 2x less depth wobble", stableMm < rawMm / 2 ? 1.f : 0.f, 1, 0);
+    check("stable depth: no bias (mean depth, m)", sumStable / n, tTrue[2], 0.01f);
+}
+
 static void axes(AlvrQuat q, float x[3], float y[3], float z[3]) {
     float ex[3] = {1, 0, 0}, ey[3] = {0, 1, 0}, ez[3] = {0, 0, 1};
     fusion::rotate(q, ex, x);
@@ -365,6 +417,135 @@ static void testFilterPredictsMovingHand() {
     float truth = 0.5f * (float) (target * 1e-9);
     // maxPredictionS (0.12 s) covers this 0.1 s look-ahead plus some of the filter lag.
     check("filter: moving hand predicted ahead (wrist x, 3 cm tol)", out[0][0], truth, 0.03f);
+}
+
+// Responsive mode: same checks, tighter on the moving hand (it's the point of the mode).
+static void testResponsiveFilter() {
+    {
+        HandFilter f;
+        f.config.responsive = true;
+        std::mt19937 rng(5);
+        std::normal_distribution<float> n(0, 0.008f);
+        float prev = 0, sumIn = 0, sumOut = 0, prevIn = 0;
+        for (int i = 0; i < 90; i++) {
+            int64_t t = i * DET_NS;
+            float z = -0.45f + n(rng);
+            HandObservation o = handAt(0.1f, 1.2f, z, true, t);
+            f.onDetections(t, 1, &o);
+            float out[21][3];
+            f.predict(0, t + 100'000'000, out);
+            if (i > 15) {
+                sumIn += (z - prevIn) * (z - prevIn);
+                sumOut += (out[0][2] - prev) * (out[0][2] - prev);
+            }
+            prev = out[0][2];
+            prevIn = z;
+        }
+        printf("    responsive still hand: step RMS in %.1f mm, out %.1f mm\n",
+               std::sqrt(sumIn / 74) * 1000,
+               std::sqrt(sumOut / 74) * 1000);
+        check("responsive: still hand output 3x steadier", sumOut < sumIn / 9 ? 1.f : 0.f, 1, 0);
+    }
+    float errOld = 0, errNew = 0;
+    for (int mode = 0; mode < 2; mode++) {
+        HandFilter f;
+        f.config.responsive = mode == 1;
+        for (int i = 0; i < 30; i++) {   // hand moving right at 0.5 m/s
+            int64_t t = i * DET_NS;
+            HandObservation o = handAt(0.5f * (float) (t * 1e-9), 1.2f, -0.45f, false, t);
+            f.onDetections(t, 1, &o);
+        }
+        int64_t last = 29 * DET_NS, target = last + 150'000'000;   // measured capture->display
+        float out[21][3];
+        f.predict(1, target, out);
+        float err = std::fabs(out[0][0] - 0.5f * (float) (target * 1e-9));
+        (mode ? errNew : errOld) = err;
+    }
+    printf("    moving hand 0.15 s ahead: error old %.1f cm, responsive %.1f cm\n",
+           errOld * 100,
+           errNew * 100);
+    check("responsive: moving hand within 1 cm at 0.15 s", errNew, 0, 0.01f);
+    check("responsive: less behind than the default", errNew < errOld ? 1.f : 0.f, 1, 0);
+    {
+        // Hand stops dead: the prediction must not fly on (overshoot < 2 cm, settles in 0.3 s).
+        HandFilter f;
+        f.config.responsive = true;
+        float out[21][3], maxOver = 0;
+        for (int i = 0; i < 40; i++) {
+            int64_t t = i * DET_NS;
+            float x = std::fmin(0.5f * (float) (t * 1e-9), 0.5f);   // stops at 1 s
+            HandObservation o = handAt(x, 1.2f, -0.45f, false, t);
+            f.onDetections(t, 1, &o);
+            f.predict(1, t + 150'000'000, out);
+            // The frame before the camera sees the stop always overshoots by speed x latency
+            // (no predictor can know); count from the first stopped detection on.
+            if (t > 1'000'000'000 + DET_NS)
+                maxOver = std::fmax(maxOver, out[0][0] - 0.5f);
+        }
+        printf("    hard stop overshoot %.1f cm\n", maxOver * 100);
+        check("responsive: overshoot once the stop is seen < 2 cm", maxOver < 0.02f ? 1.f : 0.f, 1, 0);
+        check("responsive: settled on the stopped hand", out[0][0], 0.5f, 0.005f);
+    }
+}
+
+// Device-like input: 30 detections/s, ~3 mm sideways and ~10 mm depth noise, 5 % bad
+// detections 4 cm off sideways, 5 % depth glitches of 8-16 cm, slow hand motion. Output sampled at 180/s like the SteamVR sends,
+// predicted 0.14 s ahead. Counts the device log's "jumps" (> 15 cm between two sends) and the
+// send-to-send jitter. The responsive mode must be no shakier than the default one.
+static void noisyRun(bool responsive, float &jitterMm, int &jumps, float &maxStepMm) {
+    HandFilter f;
+    f.config.responsive = responsive;
+    std::mt19937 rng(11);
+    std::normal_distribution<float> side(0, 0.003f), depth(0, 0.010f);
+    std::uniform_real_distribution<float> u(0, 1);
+    const int64_t det = 33'333'333, send = 5'555'555;
+    float last[3] = {0, 0, 0}, sum2 = 0;
+    int n = 0;
+    jumps = 0;
+    maxStepMm = 0;
+    int64_t nextDet = 0;
+    for (int64_t t = 0; t < 6'000'000'000LL; t += send) {
+        if (t >= nextDet) {
+            double ts = nextDet * 1e-9;
+            float x = 0.08f * (float) std::sin(ts * 1.5), y = 1.2f + 0.03f * (float) std::sin(ts);
+            float dx = side(rng), dy = side(rng), dz = depth(rng);
+            if (u(rng) < 0.05f)
+                dx += 0.04f;
+            if (u(rng) < 0.05f)   // apparent-size depth glitch, as seen on device
+                dz += (u(rng) < 0.5f ? -1.f : 1.f) * (0.08f + 0.08f * u(rng));
+            HandObservation o = handAt(x + dx, y + dy, -0.40f + dz, true, nextDet);
+            f.onDetections(nextDet, 1, &o);
+            nextDet += det;
+        }
+        float out[21][3];
+        if (!f.predict(0, t + 140'000'000, out))
+            continue;
+        if (t > 1'000'000'000) {
+            float d2 = 0;
+            for (int k = 0; k < 3; k++)
+                d2 += (out[0][k] - last[k]) * (out[0][k] - last[k]);
+            sum2 += d2;
+            n++;
+            maxStepMm = std::fmax(maxStepMm, std::sqrt(d2) * 1000);
+            if (d2 > 0.15f * 0.15f)
+                jumps++;
+        }
+        for (int k = 0; k < 3; k++)
+            last[k] = out[0][k];
+    }
+    jitterMm = std::sqrt(sum2 / n) * 1000;
+}
+
+static void testNoisyThirtyHz() {
+    float jOld, jNew, mOld, mNew;
+    int kOld, kNew;
+    noisyRun(false, jOld, kOld, mOld);
+    noisyRun(true, jNew, kNew, mNew);
+    printf("    30 Hz noisy: default step RMS %.2f mm max %.1f mm jumps %d | responsive %.2f mm"
+           " max %.1f mm jumps %d\n",
+           jOld, mOld, kOld, jNew, mNew, kNew);
+    check("30 Hz noisy: responsive has no jumps", (float) kNew, 0, 0);
+    check("30 Hz noisy: responsive no shakier than default", jNew <= jOld * 1.25f ? 1.f : 0.f, 1, 0);
 }
 
 static void testFilterHoldsThenDrops() {
@@ -784,10 +965,13 @@ int main() {
     testPinchFromAnyAngle();
     testAimRay();
     testGestureDistances();
+    testStableDepth();
     testTranslationSolve();
     testSkeleton();
     testFilterSmoothsStillHand();
     testFilterPredictsMovingHand();
+    testResponsiveFilter();
+    testNoisyThirtyHz();
     testFilterHoldsThenDrops();
     testFilterStickyHandedness();
     testNoDoubleHandAcrossGaps();

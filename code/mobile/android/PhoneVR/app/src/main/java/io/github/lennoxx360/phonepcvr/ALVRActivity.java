@@ -207,7 +207,15 @@ public class ALVRActivity extends AppCompatActivity
         arCore.setSharedCameraForHands(
                 getSharedPreferences("settings", MODE_PRIVATE).getBoolean("hand_tracking", false)
                         && Settings.experimentalBool(settings(), Settings.HANDS_HD_CAMERA));
+        arCore.setForceNoStabilization(
+                Settings.experimentalBool(settings(), Settings.CAMERA_NO_STABILIZATION));
+        arCore.setForceUltrawide(Settings.experimentalBool(settings(), Settings.HANDS_ULTRAWIDE));
+        setHandHoldNative(!Settings.experimentalBool(settings(), Settings.HANDS_NO_6DOF_PAUSE));
+        arCore.setTorch(Settings.experimentalBool(settings(), Settings.TRACKING_TORCH));
         updateArOverlayVisibility();
+        float[] cam = PhoneProfiles.cameraInHead();
+        setCameraInHeadNative(cam[0], cam[1], cam[2]);
+        Log.i(TAG, "phone profile: " + PhoneProfiles.currentName());
         setTimewarpEnabledNative(
                 getSharedPreferences("settings", MODE_PRIVATE).getBoolean("timewarp", true));
         glView.setEGLContextClientVersion(3);
@@ -562,6 +570,10 @@ public class ALVRActivity extends AppCompatActivity
                     Settings.tuneValue(p, Settings.PC_ASSIST_MBPS));
         int handsWhich = Math.round(Settings.tuneValue(p, Settings.HANDS_WHICH));
         setHandModeNative(handsWhich);
+        setHandsResponsiveNative(Settings.experimentalBool(p, Settings.HANDS_RESPONSIVE));
+        setHandsStableDepthNative(Settings.experimentalBool(p, Settings.HANDS_STABLE_DEPTH));
+        if (handTracker != null)
+            handTracker.setPipelined(Settings.experimentalBool(p, Settings.HANDS_PIPELINED));
         if (handTracker != null) handTracker.setNumHands(handsWhich == 0 ? 2 : 1);
         setPhoneGesturesNative(
                 Settings.experimentalBool(p, Settings.HANDS_PHONE_GESTURES),
@@ -1297,6 +1309,10 @@ public class ALVRActivity extends AppCompatActivity
     /** 0 both hands, 1 left only, 2 right only. */
     private native void setHandModeNative(int mode);
 
+    private native void setHandsResponsiveNative(boolean on);
+
+    private native void setHandsStableDepthNative(boolean on);
+
     private native void setPhoneGesturesNative(
             boolean on,
             float pinchPressMm,
@@ -1337,6 +1353,10 @@ public class ALVRActivity extends AppCompatActivity
     private native String getFusionStatusNative();
 
     private native void setTimewarpEnabledNative(boolean enabled);
+
+    private native void setHandHoldNative(boolean on);
+
+    private native void setCameraInHeadNative(float x, float y, float z);
 
     // MediaPipe worker thread (see HandTracker.ResultSink).
     private native void setHandsNative(

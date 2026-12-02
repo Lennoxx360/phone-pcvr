@@ -38,9 +38,12 @@ const bool LOG_RAW_POSES = false;
 const int64_t HAND_MAX_AGE_NS = 300'000'000;
 // Freeze head position while a hand is this close to the camera or covers this much of the
 // image (its motion corrupts ARCore's tracking), and for a while after.
-const float HAND_HOLD_DISTANCE_M = 0.30f;
-const float HAND_HOLD_IMAGE_FRACTION = 0.25f;
-const int64_t HAND_HOLD_AFTER_NS = 400'000'000;
+// Relaxed after testing: at 30 cm / 25 % the position froze ~22 % of the time with a hand held
+// in front of the face (the normal pinching pose). Now only a hand right at the lens or covering
+// a large part of ARCore's view freezes it, and only briefly.
+const float HAND_HOLD_DISTANCE_M = 0.18f;
+const float HAND_HOLD_IMAGE_FRACTION = 0.45f;
+const int64_t HAND_HOLD_AFTER_NS = 200'000'000;
 
 // Note: the Cardboard SDK cannot estimate display time and an heuristic is used instead.
 const uint64_t VSYNC_QUEUE_INTERVAL_NS = 50e6;
@@ -87,6 +90,9 @@ struct NativeContext {
     // Rotational timewarp. Render thread only, except the enabled flag.
     timewarp::Timewarp timewarp;
     std::atomic<bool> timewarpEnabled{true};
+    std::atomic<bool> handHoldEnabled{true};   // freeze 6DoF position while a hand blocks ARCore
+    std::atomic<bool> handsStableDepth{false};   // rescale MediaPipe's shape to a steady size
+    hands::HandScaleStabilizer handScale;        // MediaPipe thread only
     // Gaze pointer: a fake right controller that follows the head (replaces the tracked right
     // hand while on). Pitch trims the angle between the sent pose and SteamVR's laser.
     std::atomic<bool> gazePointer{false};
@@ -1180,6 +1186,25 @@ Java_io_github_lennoxx360_phonepcvr_ALVRActivity_setPositionalTimewarpNative(JNI
 }
 
 extern "C" JNIEXPORT void JNICALL
+Java_io_github_lennoxx360_phonepcvr_ALVRActivity_setHandsStableDepthNative(JNIEnv *,
+                                                                            jobject,
+                                                                            jboolean on) {
+    if (CTX.handsStableDepth != (bool) on)
+        info("Hands depth: %s", on ? "stable scale" : "per frame");
+    CTX.handsStableDepth = on;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_io_github_lennoxx360_phonepcvr_ALVRActivity_setHandsResponsiveNative(JNIEnv *,
+                                                                           jobject,
+                                                                           jboolean on) {
+    std::lock_guard<std::mutex> lock(CTX.handsMutex);
+    if (CTX.handFilter.config.responsive != (bool) on)
+        info("Hands filter: %s", on ? "responsive" : "default");
+    CTX.handFilter.config.responsive = on;
+}
+
+extern "C" JNIEXPORT void JNICALL
 Java_io_github_lennoxx360_phonepcvr_ALVRActivity_setHandModeNative(JNIEnv *, jobject, jint mode) {
     std::lock_guard<std::mutex> lock(CTX.handsMutex);
     int m = mode < 0 || mode > 2 ? 0 : (int) mode;
@@ -1737,6 +1762,19 @@ Java_io_github_lennoxx360_phonepcvr_ALVRActivity_setTimewarpEnabledNative(JNIEnv
     CTX.timewarpEnabled = on;
 }
 
+extern "C" JNIEXPORT void JNICALL
+Java_io_github_lennoxx360_phonepcvr_ALVRActivity_setHandHoldNative(JNIEnv *, jobject, jboolean on) {
+    CTX.handHoldEnabled = on;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_io_github_lennoxx360_phonepcvr_ALVRActivity_setCameraInHeadNative(
+    JNIEnv *, jobject, jfloat x, jfloat y, jfloat z) {
+    const float c[3] = {x, y, z};
+    CTX.poseFusion.setCameraInHead(c);
+    info("Camera in head: %.3f %.3f %.3f m", x, y, z);
+}
+
 // MediaPipe worker thread: one hand-landmarker result (0-2 hands) for an ARCore camera frame.
 extern "C" JNIEXPORT void JNICALL Java_io_github_lennoxx360_phonepcvr_ALVRActivity_setHandsNative(
     JNIEnv *env,
@@ -1750,11 +1788,14 @@ extern "C" JNIEXPORT void JNICALL Java_io_github_lennoxx360_phonepcvr_ALVRActivi
     jfloatArray cameraPoseArr,
     jfloat detectMs) {
     jboolean labelledLeft[2];
-    float image2d[2 * 21 * 2], world3d[2 * 21 * 3], k[6], cam[7];
+    float image2d[2 * 21 * 2], world3d[2 * 21 * 3], k[15], cam[7];
     env->GetBooleanArrayRegion(labelledLeftArr, 0, 2, labelledLeft);
     env->GetFloatArrayRegion(image2dArr, 0, 2 * 21 * 2, image2d);
     env->GetFloatArrayRegion(world3dArr, 0, 2 * 21 * 3, world3d);
-    env->GetFloatArrayRegion(intrinsicsArr, 0, 6, k);
+    // 6 = plain; 10 = ultrawide hands (+ ARCore's own fx fy cx cy); 15 = + distortion to undo.
+    int kLen = std::min(15, (int) env->GetArrayLength(intrinsicsArr));
+    env->GetFloatArrayRegion(intrinsicsArr, 0, kLen, k);
+    if (kLen >= 15) hands::undistortLandmarks(image2d, 2 * 21, k, &k[10]);
     env->GetFloatArrayRegion(cameraPoseArr, 0, 7, cam);
     hands::Intrinsics intr = {k[0], k[1], k[2], k[3], k[4], k[5]};
     float camT[3] = {cam[0], cam[1], cam[2]};
@@ -1764,6 +1805,13 @@ extern "C" JNIEXPORT void JNICALL Java_io_github_lennoxx360_phonepcvr_ALVRActivi
     AlvrPose head = CTX.deviceMotion.pose;   // last head pose sent (output world + floor)
     for (int h = 0; h < handCount && h < 2; h++) {
         hands::HandObservation obs;
+        if (CTX.handsStableDepth) {
+            float(*w)[3] = (float(*)[3]) & world3d[h * 21 * 3];
+            float f = CTX.handScale.factor(w);
+            for (int i = 0; i < 21; i++)
+                for (int a = 0; a < 3; a++)
+                    w[i][a] *= f;
+        }
         if (!hands::placeHand((const float(*)[3]) & world3d[h * 21 * 3],
                               (const float(*)[2]) & image2d[h * 21 * 2],
                               intr,
@@ -1786,15 +1834,29 @@ extern "C" JNIEXPORT void JNICALL Java_io_github_lennoxx360_phonepcvr_ALVRActivi
 
         // A hand close to the camera fills the image and drags ARCore's tracking with it:
         // stop trusting ARCore position until shortly after it's gone.
+        // With ultrawide hands, measure in ARCore's own (narrower) view: a hand the ultrawide
+        // sees off to the side doesn't block ARCore at all.
         float minX = 1, minY = 1, maxX = 0, maxY = 0;
         for (int i = 0; i < 21; i++) {
-            minX = std::min(minX, image2d[(h * 21 + i) * 2]);
-            maxX = std::max(maxX, image2d[(h * 21 + i) * 2]);
-            minY = std::min(minY, image2d[(h * 21 + i) * 2 + 1]);
-            maxY = std::max(maxY, image2d[(h * 21 + i) * 2 + 1]);
+            float u = image2d[(h * 21 + i) * 2], v = image2d[(h * 21 + i) * 2 + 1];
+            if (kLen >= 10) {
+                u = ((u * k[4] - k[2]) / k[0] * k[6] + k[8]) / k[4];
+                v = ((v * k[5] - k[3]) / k[1] * k[7] + k[9]) / k[5];
+            }
+            minX = std::min(minX, u);
+            maxX = std::max(maxX, u);
+            minY = std::min(minY, v);
+            maxY = std::max(maxY, v);
         }
+        minX = std::max(minX, 0.f);
+        minY = std::max(minY, 0.f);
+        maxX = std::min(maxX, 1.f);
+        maxY = std::min(maxY, 1.f);
         float area = std::max(0.f, maxX - minX) * std::max(0.f, maxY - minY);
-        if (obs.cameraDistanceM < HAND_HOLD_DISTANCE_M || area > HAND_HOLD_IMAGE_FRACTION)
+        bool inArCoreView = maxX > minX && maxY > minY;
+        if (CTX.handHoldEnabled &&
+            ((inArCoreView && obs.cameraDistanceM < HAND_HOLD_DISTANCE_M) ||
+             area > HAND_HOLD_IMAGE_FRACTION))
             CTX.poseFusion.holdPosition((int64_t) captureNs + HAND_HOLD_AFTER_NS);
     }
 

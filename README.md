@@ -25,8 +25,10 @@ an issue and say how it went.
 
 ## Setup
 
-1. Install SteamVR and unzip ALVR v20.8.0 on the PC. Run `ALVR Dashboard.exe` and go through
-   its setup.
+1. Download the zip from the Releases page, unzip it on the PC and double-click **Setup.bat**.
+   It checks SteamVR, downloads ALVR v20.8.0 and sets it up, makes a desktop shortcut, and can
+   install the app on a USB-connected phone. (By hand: install SteamVR, unzip ALVR v20.8.0, run
+   `ALVR Dashboard.exe` and go through its setup.)
 2. Install the APK from the Releases page on the phone.
 3. Open Phone PCVR, tap Start VR, scan your headset's QR code (or skip).
 4. In the ALVR dashboard click Trust next to the phone, then start SteamVR from there.

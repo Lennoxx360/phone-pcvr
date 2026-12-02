@@ -22,6 +22,7 @@ import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarkerResult;
 import java.nio.ByteBuffer;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Runs MediaPipe Hand Landmarker on a background thread, either on the app's own HD camera stream
@@ -69,6 +70,142 @@ public class HandTracker {
         this.sink = sink;
         thread.start();
         handler = new Handler(thread.getLooper());
+        convThread.start();
+        convHandler = new Handler(convThread.getLooper());
+    }
+
+    // ---- Pipelined mode (experimental toggle) ----
+    // Converting a frame (YUV -> RGBA, ~7-12 ms) used to happen on the MediaPipe thread, and any
+    // camera frame arriving meanwhile was dropped: ~15 hands/s at ~30-38 ms inference. Pipelined,
+    // the next frame is converted on its own thread while MediaPipe works on the current one, and
+    // MediaPipe always takes the newest converted frame.
+    private volatile boolean pipelined = false;
+    private final HandlerThread convThread = new HandlerThread("PVR-HandsConv");
+    private final Handler convHandler;
+    private final AtomicBoolean convBusy = new AtomicBoolean(false);
+    private final AtomicReference<Pending> pendingSlot = new AtomicReference<>();
+    private final java.util.ArrayDeque<Bitmap> freeBitmaps = new java.util.ArrayDeque<>();
+
+    private static final class Pending {
+        Bitmap bmp;
+        long cameraTs, captureBootNs, t0Ns;
+        float scale, convMs;
+        int width, height;
+        PoseSource poses;
+    }
+
+    /** UI thread, before VR starts: convert and detect on separate threads. */
+    public void setPipelined(boolean on) {
+        pipelined = on;
+    }
+
+    private Bitmap takeBitmap(int w, int h) {
+        synchronized (freeBitmaps) {
+            Bitmap b = freeBitmaps.poll();
+            if (b != null && b.getWidth() == w && b.getHeight() == h) return b;
+        }
+        return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+    }
+
+    private void releaseBitmap(Bitmap b) {
+        synchronized (freeBitmaps) {
+            if (freeBitmaps.size() < 3) freeBitmaps.add(b);
+        }
+    }
+
+    // Camera thread hands over; conversion thread converts; MediaPipe thread detects.
+    private void submitPipelined(
+            Image image, long cameraTs, long captureBootNs, float scale, PoseSource poses) {
+        if (!convBusy.compareAndSet(false, true)) {
+            image.close();
+            return;
+        }
+        convHandler.post(
+                () -> {
+                    Pending pd = null;
+                    try {
+                        long t0 = SystemClock.elapsedRealtimeNanos();
+                        int w = image.getWidth(), h = image.getHeight();
+                        Bitmap bmp = takeBitmap(w, h);
+                        Image.Plane[] pl = image.getPlanes();
+                        if (yuvToRgbaNative(
+                                pl[0].getBuffer(),
+                                pl[1].getBuffer(),
+                                pl[2].getBuffer(),
+                                pl[0].getRowStride(),
+                                pl[1].getRowStride(),
+                                pl[1].getPixelStride(),
+                                w,
+                                h,
+                                bmp)) {
+                            pd = new Pending();
+                            pd.bmp = bmp;
+                            pd.cameraTs = cameraTs;
+                            pd.captureBootNs = captureBootNs;
+                            pd.t0Ns = t0;
+                            pd.scale = scale;
+                            pd.width = w;
+                            pd.height = h;
+                            pd.poses = poses;
+                            pd.convMs = (SystemClock.elapsedRealtimeNanos() - t0) / 1e6f;
+                        } else {
+                            releaseBitmap(bmp);
+                            pipelined = false; // no native conversion: back to the old path
+                            Log.w(TAG, "pipelined hands need native conversion, turning it off");
+                        }
+                    } catch (Throwable e) {
+                        Log.w(TAG, "hand frame conversion failed", e);
+                    } finally {
+                        image.close();
+                        convBusy.set(false);
+                    }
+                    if (pd != null) {
+                        Pending old = pendingSlot.getAndSet(pd);
+                        if (old != null) releaseBitmap(old.bmp); // MediaPipe was still busy
+                        handler.post(this::drainPending);
+                    }
+                });
+    }
+
+    // MediaPipe thread: detect on the newest converted frame (if not already taken).
+    private void drainPending() {
+        Pending pd = pendingSlot.getAndSet(null);
+        if (pd == null) return;
+        try {
+            detectPending(pd);
+        } catch (Exception e) {
+            Log.w(TAG, "hand detection failed", e);
+        } finally {
+            releaseBitmap(pd.bmp);
+        }
+    }
+
+    private void detectPending(Pending pd) {
+        HandLandmarker lm = landmarker;
+        if (lm == null || benchmarking) return;
+        int which = lm == cpu ? 1 : 0;
+        long tsMs = pd.captureBootNs / 1_000_000L;
+        if (tsMs <= lastTimestampMs[which]) tsMs = lastTimestampMs[which] + 1;
+        lastTimestampMs[which] = tsMs;
+        long tInfer = SystemClock.elapsedRealtimeNanos();
+        HandLandmarkerResult result =
+                lm.detectForVideo(new BitmapImageBuilder(pd.bmp).build(), tsMs);
+        long tDone = SystemClock.elapsedRealtimeNanos();
+        float inferMs = (tDone - tInfer) / 1e6f;
+
+        float[][] arK = new float[1][];
+        float[] pose = pd.poses.poseAt(pd.cameraTs, arK, false);
+        long waitStart = SystemClock.elapsedRealtime();
+        while (pose == null && SystemClock.elapsedRealtime() - waitStart < POSE_WAIT_MAX_MS) {
+            SystemClock.sleep(4);
+            pose = pd.poses.poseAt(pd.cameraTs, arK, false);
+        }
+        if (pose == null) pose = pd.poses.poseAt(pd.cameraTs, arK, true);
+        float poseWaitMs = SystemClock.elapsedRealtime() - waitStart;
+        updateSharedStats(pd.width, pd.height, pd.convMs, inferMs, poseWaitMs, pose == null);
+        if (pose == null) return;
+        float[] intrinsics = scaledIntrinsics(arK[0], pd.scale, pd.width, pd.height);
+        deliver(result, pd.captureBootNs, intrinsics, pose, (tDone - pd.t0Ns) / 1e6f, pd.bmp);
     }
 
     /** UI thread. MediaPipe is only loaded the first time hand tracking is switched on. */
@@ -300,10 +437,7 @@ public class HandTracker {
             remoteStatNoPose++;
             return;
         }
-        float[] k = arK[0];
-        float[] intrinsics = {
-            k[0] * f.scale, k[1] * f.scale, k[2] * f.scale, k[3] * f.scale, f.width, f.height
-        };
+        float[] intrinsics = scaledIntrinsics(arK[0], f.scale, f.width, f.height);
         sink.onHands(
                 f.captureBootNs,
                 r.handCount,
@@ -393,6 +527,20 @@ public class HandTracker {
         return delegateName;
     }
 
+    // fx fy cx cy scaled to this stream, width, height; then (ultrawide hands) ARCore's own
+    // fx fy cx cy, scaled the same way, and lens distortion k1 k2 k3 p1 p2 (unitless) as given.
+    private static float[] scaledIntrinsics(float[] k, float scale, float width, float height) {
+        float[] out = new float[k.length >= 10 ? k.length : 6];
+        for (int i = 0; i < 4; i++) out[i] = k[i] * scale;
+        out[4] = width;
+        out[5] = height;
+        if (k.length >= 10) {
+            for (int i = 6; i < 10; i++) out[i] = k[i] * scale;
+            for (int i = 10; i < k.length; i++) out[i] = k[i];
+        }
+        return out;
+    }
+
     public boolean isEnabled() {
         return enabled;
     }
@@ -432,6 +580,10 @@ public class HandTracker {
             long captureBootNs,
             float intrinsicsScale,
             PoseSource poses) {
+        if (pipelined && nativeConvert && !benchmarking && activePcAssist() == null) {
+            submitPipelined(image, cameraTs, captureBootNs, intrinsicsScale, poses);
+            return;
+        }
         if (!busy.compareAndSet(false, true)) {
             image.close();
             return;
@@ -503,24 +655,17 @@ public class HandTracker {
         }
         if (pose == null) pose = poses.poseAt(cameraTs, arK, true);
         float poseWaitMs = SystemClock.elapsedRealtime() - waitStart;
-        updateSharedStats(image, convMs, inferMs, poseWaitMs, pose == null);
+        updateSharedStats(
+                image.getWidth(), image.getHeight(), convMs, inferMs, poseWaitMs, pose == null);
         if (pose == null) return; // ARCore never saw this frame tracking: no 3D placement
 
-        float[] k = arK[0];
-        float[] intrinsics = {
-            k[0] * scale,
-            k[1] * scale,
-            k[2] * scale,
-            k[3] * scale,
-            image.getWidth(),
-            image.getHeight()
-        };
+        float[] intrinsics = scaledIntrinsics(arK[0], scale, image.getWidth(), image.getHeight());
         float detectMs = (tDone - t0) / 1e6f;
         deliver(result, captureBootNs, intrinsics, pose, detectMs, bmp);
     }
 
     private void updateSharedStats(
-            Image image, float convMs, float inferMs, float poseWaitMs, boolean noPose) {
+            int width, int height, float convMs, float inferMs, float poseWaitMs, boolean noPose) {
         long now = SystemClock.elapsedRealtime();
         if (statStartMs == 0) statStartMs = now;
         statFrames++;
@@ -536,13 +681,15 @@ public class HandTracker {
                             "own stream %dx%d via %s on %s: %.1f frames/s, convert %.1f ms, infer"
                                     + " %.1f ms, pose wait %.1f ms, no pose %d, hand-ARCore"
                                     + " offset %.1f ms",
-                            image.getWidth(),
-                            image.getHeight(),
-                            mediaImageInput
-                                    ? "YUV direct"
-                                    : nativeConvert
-                                            ? "native RGBA (full size)"
-                                            : "Java RGBA (half)",
+                            width,
+                            height,
+                            pipelined
+                                    ? "native RGBA, pipelined"
+                                    : mediaImageInput
+                                            ? "YUV direct"
+                                            : nativeConvert
+                                                    ? "native RGBA (full size)"
+                                                    : "Java RGBA (half)",
                             delegateName,
                             statFrames * 1000f / (now - statStartMs),
                             statConvMs / statFrames,
@@ -558,6 +705,8 @@ public class HandTracker {
 
     /** Render thread: true if a new camera image should be handed over now. */
     public boolean wantsFrame() {
+        if (pipelined && nativeConvert && !benchmarking && activePcAssist() == null)
+            return enabled && !convBusy.get() && landmarker != null;
         return enabled && !busy.get() && (landmarker != null || activePcAssist() != null);
     }
 
@@ -594,6 +743,7 @@ public class HandTracker {
                     gpu = cpu = landmarker = null;
                 });
         thread.quitSafely();
+        convThread.quitSafely();
     }
 
     private HandLandmarker create(Delegate delegate) {

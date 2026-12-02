@@ -8,6 +8,11 @@ WHAT YOU NEED
   - PC and phone on the same fast Wi-Fi (5 GHz). Best: turn on Windows
     "Mobile hotspot" (5 GHz) and connect the phone straight to the PC.
 
+EASY WAY
+   Double-click Setup.bat. It checks SteamVR, downloads ALVR v20.8.0 and sets it up for
+   this app, makes a desktop shortcut, and can install the app over USB. Then skip to 3).
+   The steps below are the same thing by hand.
+
 1) INSTALL THE APP ON THE PHONE
    Option A (no PC tools): copy the .apk to the phone (USB, Drive, Discord...),
      tap it, and allow "Install unknown apps" for whichever app opened it.
